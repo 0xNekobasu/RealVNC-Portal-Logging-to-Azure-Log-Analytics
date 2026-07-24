@@ -53,6 +53,15 @@ STREAM_NAME = "Custom-" + TABLE_NAME
 # Default first-run bootstrap window (15 minutes) if LOOKBACK_MS is not set.
 DEFAULT_LOOKBACK_MS = 900000
 
+# Safety cap on how many pages we walk backward through the audit history in a
+# single run (each page is ~20 events). Bounds the very first run after a long
+# gap so it can't try to page the entire account history at once; any remaining
+# older events are picked up on the next run. Override with MAX_AUDIT_PAGES.
+try:
+    MAX_AUDIT_PAGES = int(os.getenv("MAX_AUDIT_PAGES", "200"))
+except ValueError:
+    MAX_AUDIT_PAGES = 200
+
 # Checkpoint (watermark) location in the function's storage account.
 CHECKPOINT_CONTAINER = os.getenv("CHECKPOINT_CONTAINER", "checkpoints")
 CHECKPOINT_BLOB = os.getenv("CHECKPOINT_BLOB", "realvnc-watermark.json")
@@ -217,51 +226,77 @@ def write_checkpoint(last_timestamp, seen_ids):
 
 def get_portal_logs(bearer_token, from_ms):
     """
-    Calls the RealVNC portal audit API to pull logs from ``from_ms`` onwards,
-    handling pagination.
+    Pulls RealVNC portal audit events at or newer than ``from_ms``.
+
+    The RealVNC audit API's ``from`` parameter does NOT reliably return the most
+    recent events once it is more than ~10 days in the past: rather than meaning
+    "everything since this time", it returns a single ~20-event page anchored
+    near ``from`` and its ``next`` link narrows a fixed ``[from, to]`` window
+    instead of walking toward the present. Querying ``from=<old watermark>`` (as
+    an aged checkpoint produces) therefore silently misses newer events, which
+    stalls ingestion indefinitely.
+
+    To be robust we instead request newest-first (``order=DESC`` with no
+    ``from``), whose first page always holds the most recent events, and page
+    backward via the ``next`` cursor, stopping as soon as we reach an event
+    strictly older than ``from_ms``. Events at exactly ``from_ms`` are returned
+    (inclusive) so same-millisecond arrivals aren't lost; the caller's id-based
+    de-dup drops any already ingested at the boundary.
 
     Args:
         bearer_token (str): The RealVNC portal bearer token.
-        from_ms (int): Unix time (ms) to pull events from (inclusive).
+        from_ms (int): Unix time (ms). Events at or newer than this are returned.
 
     Returns:
-        list: An array of event objects. Empty if none were found.
+        list: Event objects at or newer than ``from_ms``. Empty if none.
     """
     str_audit_url = "https://connect-api.services.vnc.com"
-    obj_parameters_json = {
-        "order": "DESC",
-        "from": from_ms,
-    }
     obj_headers_json = {
         "Accept": "application/json",
         "Authorization": f"Bearer {bearer_token}",
     }
+    # Newest-first with no `from`: the first page holds the most recent events.
     response = requests.get(
         url=str_audit_url + "/1.0/audit",
         headers=obj_headers_json,
-        params=obj_parameters_json,
+        params={"order": "DESC"},
         timeout=30,
     )
-    if not check_response(response):
-        logging.error("ERROR: Issue with API call for obtaining audit logs")
-        return []
-    obj_rvnc_logs_json = json.loads(response.text)
-    # Pagination - keep grabbing logs for the time period until none remain.
-    while response.links:
-        logging.info("Pagination detected, obtaining additional logs")
+    collected = []
+    pages = 0
+    while True:
+        pages += 1
+        if not check_response(response):
+            logging.error("ERROR: Issue with API call for obtaining audit logs")
+            break
+        events = json.loads(response.text).get("events", [])
+        if not events:
+            break
+        reached_boundary = False
+        for event in events:
+            if _event_ts(event) >= from_ms:
+                collected.append(event)
+            else:
+                # DESC order: this and everything after it is older than the
+                # watermark and already ingested.
+                reached_boundary = True
+        next_link = response.links.get("next", {}).get("url")
+        if reached_boundary or not next_link or pages >= MAX_AUDIT_PAGES:
+            if pages >= MAX_AUDIT_PAGES and not reached_boundary:
+                logging.warning(
+                    "Reached MAX_AUDIT_PAGES (%d) before crossing the watermark; "
+                    "older events will be collected on the next run",
+                    MAX_AUDIT_PAGES,
+                )
+            break
+        logging.info("Paging backward for older events (page %d)", pages + 1)
         response = requests.get(
-            url=str_audit_url + str(response.links["next"].get("url")),
+            url=str_audit_url + str(next_link),
             headers=obj_headers_json,
             timeout=30,
         )
-        if not check_response(response):
-            logging.error("ERROR: Issue with API call during pagination")
-            break
-        obj_pg_response = json.loads(response.text)
-        obj_rvnc_logs_json = {
-            "events": obj_rvnc_logs_json["events"] + obj_pg_response["events"]
-        }
-    return obj_rvnc_logs_json.get("events", [])
+    logging.info("Collected %d event(s) at or newer than the watermark", len(collected))
+    return collected
 
 
 def upload_to_log_analytics(arr_events):

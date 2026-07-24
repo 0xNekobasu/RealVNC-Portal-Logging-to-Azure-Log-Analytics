@@ -136,29 +136,40 @@ def get_portal_logs(bearerToken):
     """
     # Setup the http request to call the audit logs
     strAuditUrl = "https://connect-api.services.vnc.com"
-    objParametersJson={
-        "order":"DESC",
-        "from":set_log_time_window()
-    }
     objHeadersJson={
         "Accept":"application/json",
         "Authorization":f"Bearer {bearerToken}" # Generates the bearer token at this point.
     }
-    response = requests.get(url=strAuditUrl+"/1.0/audit",headers=objHeadersJson,params=objParametersJson)
-    if check_response(response) == False:
-        logging.error("ERROR: Issue with API call for obtaining Audit logs")
-        logging.error(response)
-        return response
-    objRVNCLogsJson = json.loads(response.text)
-    #Pagination checks, will go and grab all the logs for the time period until we have no more left. 
-    while (response.links):
+    intFromMs = set_log_time_window() # Only keep events at or newer than this.
+    # NOTE: the RealVNC audit API's "from" parameter does not reliably return the
+    # most recent events once it is more than ~10 days in the past - it returns a
+    # page anchored near "from" and its "next" link narrows a fixed window rather
+    # than walking to the present. So instead of querying with "from", we request
+    # newest-first (order=DESC) and page backward until we reach events older than
+    # our window. This keeps the script correct even if a scheduled run is missed.
+    response = requests.get(url=strAuditUrl+"/1.0/audit",headers=objHeadersJson,params={"order":"DESC"})
+    arrEvents = []
+    intPages = 0
+    while True:
+        intPages += 1
+        if check_response(response) == False:
+            logging.error("ERROR: Issue with API call for obtaining Audit logs")
+            logging.error(response)
+            break
+        arrPageEvents = json.loads(response.text).get("events",[])
+        if not arrPageEvents:
+            break
+        boolReachedBoundary = False
+        for objEvent in arrPageEvents:
+            if int(objEvent.get("timestamp",0)) >= intFromMs:
+                arrEvents.append(objEvent)
+            else:
+                boolReachedBoundary = True # DESC order: rest are older, already handled.
+        # Stop once we've paged back past our window, run out of pages, or hit the cap.
+        if boolReachedBoundary or not response.links or intPages >= 200:
+            break
         logging.info("Pagination detected, obtaining additional logs")
         response = requests.get(url=strAuditUrl+str(response.links['next'].get('url')),headers=objHeadersJson)
-        objPgResponse = json.loads(response.text)
-        objRVNCLogsJson = {
-            'events':objRVNCLogsJson['events']+ objPgResponse['events'] #Merges any paginated log lines together
-        }
-    arrEvents = objRVNCLogsJson.get("events",[])
     return arrEvents # This is an array of pythonObjects
 
 def upload_to_log_analytics(arrEvents):
