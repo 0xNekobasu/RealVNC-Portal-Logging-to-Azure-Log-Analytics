@@ -1,6 +1,6 @@
-# RealVNC Portal Logs to Azure Log Analytics (legacy on-prem script)
+# RealVNC Portal Logs to Azure Log Analytics ('on-prem' script)
 
-The original standalone Python script. It pulls RealVNC portal audit logs and pushes them into a Log Analytics custom table (`RealVNC_PortalLogs_CL`). Run it on whatever schedule you like with cron, Jenkins, or any other scheduler.
+A standalone Python script. It pulls RealVNC portal audit logs and pushes them into a Log Analytics custom table (`RealVNC_PortalLogs_CL`). Run it on whatever schedule you like with cron, Jenkins, or any other scheduler.
 
 If you would rather not manage a machine or a scheduler, take a look at the [Azure Function App version](../Portal_Logs_2_Log_Analytics_FunctionApp/) instead. It deploys in one click and sets up the Azure side for you.
 
