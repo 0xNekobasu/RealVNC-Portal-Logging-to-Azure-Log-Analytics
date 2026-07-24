@@ -11,3 +11,6 @@ __pycache__/
 Portal_Logs_2_Log_Analytics_FunctionApp/local.settings.json
 Portal_Logs_2_Log_Analytics_FunctionApp/.python_packages/
 Portal_Logs_2_Log_Analytics_FunctionApp/.venv/
+
+#testing
+.env
